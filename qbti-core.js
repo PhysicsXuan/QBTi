@@ -561,20 +561,19 @@ window.QBTI = (function(){
   /* ==========================================================
      ★ 问卷有效性分析（极严机制，防止瞎填）
      ========================================================== */
+  /* ==========================================================
+     问卷有效性分析（时间优先；连续相同选项不等于乱填）
+     ========================================================== */
   function analyzeResponseValidity(answers, timings){
     const total = QUESTIONS.length;
     const vals = [];
-    let missingCount = 0;
-    
+    let missing = 0;
     for(let i = 1; i <= total; i++){
-      if(answers[i] == null) {
-        missingCount++;
-      } else {
-        vals.push(answers[i]);
-      }
+      const v = answers[i];
+      if(v == null) missing++;
+      else vals.push(v);
     }
-    
-    if(missingCount > 0){
+    if(missing > 0){
       return {
         authenticity: 0,
         score: 100,
@@ -582,8 +581,10 @@ window.QBTI = (function(){
         levelText: '未完成',
         flags: ['未完成全部题目'],
         parentReasons: ['孩子未完成全部题目，无法评估真实性'],
-        advice: '建议让孩子重新完整地做一次。',
-        details: { missing: missingCount }
+        advice: '建议让孩子在安静、不被打扰的时间重新完整地完成一次。',
+        avgTime: null,
+        totalTime: null,
+        details: { missing: missing, timingKnown: false }
       };
     }
 
@@ -591,16 +592,14 @@ window.QBTI = (function(){
     const mean = vals.reduce((a,b) => a + b, 0) / vals.length;
     const variance = vals.reduce((a,v) => a + Math.pow(v - mean, 2), 0) / vals.length;
     const std = Math.sqrt(variance);
-    
     const extremeCount = vals.filter(v => v === 1 || v === 5).length;
     const extremeRatio = extremeCount / vals.length;
 
     let maxRun = 1, run = 1;
     for(let i = 1; i < vals.length; i++){
-      if(vals[i] === vals[i-1]){ run++; maxRun = Math.max(maxRun, run); }
+      if(vals[i] === vals[i-1]){ run++; if(run > maxRun) maxRun = run; }
       else run = 1;
     }
-
     let patternCount = 0;
     for(let i = 2; i < vals.length; i++){
       if(vals[i] - vals[i-1] === vals[i-1] - vals[i-2]) patternCount++;
@@ -612,65 +611,91 @@ window.QBTI = (function(){
       [21,24], [22,25], [23,28],
       [31,36], [32,37], [33,38]
     ];
-    let contradictionPairs = 0;
+    let contradictions = 0;
     pairs.forEach(([a,b]) => {
-      if(answers[a] != null && answers[b] != null){
-        if(Math.abs(answers[a] - answers[b]) >= 3) contradictionPairs++;
-      }
+      if(answers[a] != null && answers[b] != null && Math.abs(answers[a] - answers[b]) >= 3) contradictions++;
     });
-
     let reverseConflict = false;
     const m13 = answers[13], m17 = answers[17], m19 = answers[19];
     if(m13 != null && m17 != null && m19 != null){
       if((m13 >= 4 || m17 >= 4) && m19 >= 4) reverseConflict = true;
     }
 
-    let avgTime = 0, totalTime = 0;
-    if(timings){
+    let avgTime = null, totalTime = null, timingCount = 0;
+    if(timings && typeof timings === 'object'){
       const times = Object.values(timings).filter(t => typeof t === 'number' && t > 0);
-      if(times.length >= total * 0.8){
-        totalTime = times.reduce((a,b) => a+b, 0);
-        avgTime = totalTime / times.length;
+      if(times.length >= total * 0.7){
+        timingCount = times.length;
+        totalTime = times.reduce((a,b) => a + b, 0);
+        avgTime = totalTime / timingCount;
       }
     }
+    const timingKnown = avgTime !== null;
+    const reasonable = timingKnown && avgTime >= 2.5;
+    const fast = timingKnown && avgTime < 2.2;
+    const noTiming = !timingKnown;
 
     let penalty = 0;
     const flags = [];
 
-    if(unique <= 2){ penalty += 60; flags.push('选项变化极少'); }
-    else if(unique <= 3){ penalty += 25; flags.push('选项高度集中'); }
-
-    if(std < 0.5){ penalty += 40; flags.push('作答几乎无波动'); }
-    else if(std < 0.8){ penalty += 15; flags.push('作答波动偏小'); }
-
-    if(maxRun >= 10){ penalty += 60; flags.push('超长连续相同选项'); }
-    else if(maxRun >= 7){ penalty += 30; flags.push('较长连续相同选项'); }
-
-    if(patternCount >= 8){ penalty += 50; flags.push('存在明显规律作答'); }
-    else if(patternCount >= 4){ penalty += 20; flags.push('疑似规律作答'); }
-
-    if(extremeRatio > 0.85){ penalty += 35; flags.push('极端选项占比过高'); }
-    else if(extremeRatio > 0.7){ penalty += 15; flags.push('极端选项偏多'); }
-
-    if(contradictionPairs >= 4){ penalty += 30; flags.push('多组关联题矛盾'); }
-    else if(contradictionPairs >= 2){ penalty += 15; flags.push('部分关联题矛盾'); }
-
-    if(reverseConflict){ penalty += 20; flags.push('正向题与反向题矛盾'); }
-
-    if(totalTime > 0){
-      if(avgTime < 1.5){ penalty += 40; flags.push('平均作答过快'); }
-      else if(avgTime < 2.5){ penalty += 20; flags.push('平均作答偏快'); }
-      if(totalTime < 100){ penalty += 30; flags.push('总用时不足2分钟'); }
+    /* 1. 作答时间：先判断节奏，再决定连续相同选项是否可疑 */
+    if(timingKnown){
+      if(avgTime < 1.0){ penalty += 35; flags.push('平均作答过快'); }
+      else if(avgTime < 1.6){ penalty += 22; flags.push('平均作答偏快'); }
+      else if(avgTime < 2.2){ penalty += 10; flags.push('平均作答略快'); }
+      if(totalTime < 60){ penalty += 20; flags.push('总用时过短'); }
+      else if(totalTime < 100){ penalty += 8; flags.push('总用时偏短'); }
     }
 
-    let score = 100 - penalty;
-    if(penalty > 70) score = Math.max(0, score - 20);
-    if(score < 0) score = 0;
+    /* 2. 选项重复：只有在时间明显过快、或没有计时数据时才作为疑点 */
+    if(fast){
+      if(unique <= 2){ penalty += 22; flags.push('选项变化极少'); }
+      else if(unique <= 3){ penalty += 10; flags.push('选项高度集中'); }
+      if(std < 0.5){ penalty += 15; flags.push('作答几乎无波动'); }
+      else if(std < 0.8){ penalty += 6; flags.push('作答波动偏小'); }
+      if(maxRun >= 15){ penalty += 15; flags.push('超长连续相同选项'); }
+      else if(maxRun >= 10){ penalty += 8; flags.push('较长连续相同选项'); }
+      else if(maxRun >= 7){ penalty += 3; }
+      if(patternCount >= 10){ penalty += 15; flags.push('存在明显规律作答'); }
+      else if(patternCount >= 6){ penalty += 6; flags.push('疑似规律作答'); }
+      if(extremeRatio > 0.85){ penalty += 8; flags.push('极端选项占比过高'); }
+      else if(extremeRatio > 0.7){ penalty += 4; }
+    } else if(noTiming){
+      if(unique <= 2){ penalty += 10; flags.push('选项变化极少'); }
+      else if(unique <= 3){ penalty += 5; flags.push('选项高度集中'); }
+      if(std < 0.45){ penalty += 7; flags.push('作答几乎无波动'); }
+      if(maxRun >= 18){ penalty += 7; flags.push('超长连续相同选项'); }
+      else if(maxRun >= 12){ penalty += 3; }
+      if(patternCount >= 12){ penalty += 7; flags.push('存在明显规律作答'); }
+      if(extremeRatio > 0.9){ penalty += 4; }
+    }
+    /* avgTime 2.2–2.5：节奏略快但不武断；连续相同选项不扣分 */
+
+    /* 3. 关联题矛盾：即使时间正常，也只做轻微扣分 */
+    if(contradictions >= 4){
+      penalty += reasonable ? 6 : 12;
+      flags.push('多组关联题矛盾');
+    } else if(contradictions >= 2){
+      penalty += reasonable ? 3 : 7;
+      flags.push('部分关联题矛盾');
+    }
+    if(reverseConflict){
+      penalty += reasonable ? 3 : 7;
+      flags.push('正向题与反向题矛盾');
+    }
+
+    penalty = Math.min(88, Math.round(penalty));
+    let authenticity = Math.max(0, 100 - penalty);
+
+    /* 即使时间正常，极端到 30 题以上完全同一项时，仅做上限保护，不判为乱填 */
+    if(reasonable && maxRun >= 30 && unique <= 2){
+      authenticity = Math.min(authenticity, 88);
+    }
 
     let level, levelText;
-    if(score >= 85){ level = 'high'; levelText = '高可信'; }
-    else if(score >= 65){ level = 'medium'; levelText = '基本可信'; }
-    else if(score >= 40){ level = 'low'; levelText = '可信度偏低'; }
+    if(authenticity >= 85){ level = 'high'; levelText = '高可信'; }
+    else if(authenticity >= 65){ level = 'medium'; levelText = '基本可信'; }
+    else if(authenticity >= 40){ level = 'low'; levelText = '可信度偏低'; }
     else { level = 'very_low'; levelText = '可信度存疑'; }
 
     const FLAG_MAP = {
@@ -682,31 +707,34 @@ window.QBTI = (function(){
       '较长连续相同选项': '有较长一段题目选择了相同选项',
       '存在明显规律作答': '答题呈现明显的规律（如 12345 循环）',
       '疑似规律作答': '疑似按规律作答',
-      '极端选项占比过高': '绝大多数题目选了"完全同意"或"完全不同意"',
-      '极端选项偏多': '极端选项偏多',
+      '极端选项占比过高': '绝大多数题目选了“完全同意”或“完全不同意”',
       '多组关联题矛盾': '在多组测量同一特质的题目上答案差异较大',
       '部分关联题矛盾': '部分关联题目答案存在不一致',
       '正向题与反向题矛盾': '在意义感题目上出现前后矛盾',
-      '平均作答过快': '平均每题作答时间不足 1.5 秒',
-      '平均作答偏快': '平均作答时间略短',
-      '总用时不足2分钟': '总作答时间不足 2 分钟'
+      '平均作答过快': '平均每题作答时间不足 1 秒',
+      '平均作答偏快': '平均每题作答时间偏短（约 1–1.6 秒）',
+      '平均作答略快': '平均每题作答时间略短（约 1.6–2.2 秒）',
+      '总用时过短': '总作答时间不足 1 分钟',
+      '总用时偏短': '总作答时间偏短（不足 1 分 40 秒）'
     };
     const parentReasons = flags.map(f => FLAG_MAP[f] || f);
 
     let advice;
     if(level === 'high'){
-      advice = '孩子的作答状态自然、真实，可以较为放心地参考本次测评结果。';
+      advice = timingKnown && reasonable
+        ? '作答节奏自然，平均每题时间充足；连续选择相同选项在多题测量中并不等于敷衍。本次结果可作参考。'
+        : '作答状态自然、真实，可以较为放心地参考本次测评结果。';
     } else if(level === 'medium'){
-      advice = '整体可信，但存在少量细节。建议以开放的心态与孩子交流。';
+      advice = '整体可信，但存在少量细节。建议以开放的心态与孩子交流，避免直接质疑。';
     } else if(level === 'low'){
-      advice = '可信度偏低，可能存在敷衍的情况。建议换一个孩子情绪放松的时机重新测评。';
+      advice = '可信度偏低。若孩子确实认真读完每道题，重复选项本身不应被当作说谎；建议先了解作答时的状态，再决定是否重测。';
     } else {
-      advice = '存在明显敷衍或乱填迹象（如全选同一项、秒答等），本报告结果可能无法反映孩子的真实状态。建议先和孩子聊聊，而不是直接使用这份报告。';
+      advice = '存在明显疑点，本次结果可能无法反映真实状态。建议先和孩子聊聊，不要在测评中施压，也不要直接给孩子贴“撒谎”标签。';
     }
 
     return {
-      score: 100 - score,
-      authenticity: score,
+      score: 100 - authenticity,
+      authenticity,
       level,
       levelText,
       flags,
@@ -714,7 +742,12 @@ window.QBTI = (function(){
       advice,
       avgTime,
       totalTime,
-      details: { std, unique, maxRun, extremeRatio, contradictionPairs }
+      timingKnown,
+      timingCount,
+      details: {
+        std, unique, maxRun, extremeRatio, contradictions,
+        reverseConflict, timingKnown, timingCount
+      }
     };
   }
 
